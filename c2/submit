@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# The planner: submit one build-one run per task (or the tasks named), each
+# naming its task in the goal. The server's queue gives each to one agent.
+#   c2/submit [NN...]
+set -euo pipefail
+. "$(dirname "$0")/env"
+cd "$STATE/checkout"
+tasks=("$@"); (( ${#tasks[@]} )) || mapfile -t tasks < <(ls tasks | sed -n 's/\.md$//p')
+for t in "${tasks[@]}"; do
+    id=$(op run .fabro/workflows/build-one/workflow.toml --target-from "$STATE/checkout" \
+        --environment local --goal "tasks/$t.md" --label "task=$t" --detach 2>&1 | tail -1)
+    echo "task $t -> run $id"
+done

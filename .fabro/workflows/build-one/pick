@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# The goal names the task, e.g. tasks/03.md: the first argument ({{ goal }}
+# in the node's script), else stdin.
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)" || exit 1
+goal=${1:-$(cat 2>/dev/null || true)}
+task=$(grep -oE 'tasks/[0-9]+\.md' <<<"$goal" | head -1 || true)
+if [[ -z "$task" || ! -f "$task" ]]; then
+    echo "The goal names no task file. stdin was: $(head -c 300 <<<"$goal")" >&2
+    exit 1
+fi
+mkdir -p .build
+basename "$task" .md > .build/target
+echo "Task $(cat .build/target), worker pid $PPID, in $PWD."

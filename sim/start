@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Start the trigger loop on every builder (or those named), as close to
+# together as SSH allows, so they race for the same tasks.
+set -euo pipefail
+. "$(dirname "$0")/config"
+vms=("$@"); (( ${#vms[@]} )) || mapfile -t vms < <(builders)
+for vm in "${vms[@]}"; do on "$vm" 'sudo systemctl enable --now factory-builder' & done
+wait
+echo "Started: ${vms[*]}"

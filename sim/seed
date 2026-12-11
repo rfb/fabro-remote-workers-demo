@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Publish this checkout's tasks/ and .fabro/ to the origin VM as main, and
+# delete every claim, result and build log there: a fresh run of the
+# simulation. Builders pick the new main up on their next loop.
+set -euo pipefail
+. "$(dirname "$0")/config"
+url=$(origin_url)
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+git init -q -b main "$tmp"
+(cd "$REPO_DIR" && tar --exclude=__pycache__ -cf - tasks .fabro) | tar -xf - -C "$tmp"
+git -C "$tmp" add -A
+git -C "$tmp" -c user.name=planner -c user.email=planner@factory.invalid \
+    commit -qm "Planner: $(ls "$tmp/tasks" | wc -l) ready tasks"
+git -C "$tmp" push -qf "$url" main
+stale=$(git ls-remote "$url" 'refs/heads/claims/*' 'refs/heads/results/*' 'refs/heads/log/*' | awk '{print ":" $2}')
+[[ -z "$stale" ]] || git -C "$tmp" push -q "$url" $stale
+echo "Seeded $url with $(ls "$tmp/tasks" | wc -l) tasks; cleared $(wc -w <<<"$stale") claim/result/log refs."

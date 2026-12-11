@@ -1,0 +1,11 @@
+# Sourced by the stage scripts. Fabro's local sandbox does not pass the
+# server's environment to stages, so a builder's settings (BUILDER_NAME,
+# CLAIM_MINUTES, WORK_SCALE, FAIL_RATE) come from this file on the machine.
+# shellcheck disable=SC1090
+[[ -r ${FACTORY_BUILDER_ENV:-/etc/factory-builder.env} ]] && . "${FACTORY_BUILDER_ENV:-/etc/factory-builder.env}"
+# Under a worker agent (c2/), the sandbox lives in the agent's directory,
+# .../agents/NAME/runs/RUN/..., which names the agent.
+if [[ -z "${BUILDER_NAME:-}" && "$PWD" =~ /agents/([^/]+)/runs/ ]]; then
+    BUILDER_NAME=${BASH_REMATCH[1]}
+fi
+: "${BUILDER_NAME:=$(hostname)}"

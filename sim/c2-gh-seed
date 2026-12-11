@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Create the GitHub repository the GitHub-target runs build: the ten tasks
+# and the workflows, one commit by "planner". Private unless --public.
+#   sim/c2-gh-seed OWNER/REPO [--public]
+set -euo pipefail
+. "$(dirname "$0")/config"
+repo=${1:?usage: sim/c2-gh-seed OWNER/REPO [--public]}
+visibility=--private; [[ ${2:-} == --public ]] && visibility=--public
+command -v gh >/dev/null || die "Needs the GitHub CLI (gh), logged in."
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+cp -r "$REPO_DIR/tasks" "$REPO_DIR/.fabro" "$tmp/"
+cat > "$tmp/README.md" <<MD
+# ${repo#*/}
+
+Target repository for the Fabro remote-workers test: ten tasks under
+\`tasks/\`; \`.fabro/workflows/build-gh\` builds the one a run's goal names.
+Each run's result lands on its run branch, \`fabro/run/<ID>\`.
+MD
+git -C "$tmp" init -q -b main
+git -C "$tmp" add -A
+git -C "$tmp" -c user.name=planner -c user.email=planner@factory.invalid commit -qm "Planner: tasks"
+gh repo create "$repo" "$visibility" --description "Fabro remote-workers test target" \
+    --source "$tmp" --remote origin --push >/dev/null
+echo "Created $repo ($visibility). Give the coordinator credentials for it: sim/c2-github."

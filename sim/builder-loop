@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# A builder's trigger, installed on each builder VM as a systemd service.
+# Runs build-task on this builder's own Fabro server, again and again. While a
+# run is live it renews the claims this builder holds; when none is live it
+# releases any a dead run left behind. It never touches another builder's
+# claims (the fix the proposal asks of option A's lease).
+#
+#   builder-loop --setup    once, at first boot: write the Fabro settings
+#   builder-loop            the loop (factory-builder.service)
+set -uo pipefail
+. /etc/factory-builder.env
+export FABRO_HOME=$HOME/.fabro FABRO_NO_UPGRADE_CHECK=1
+repo=$HOME/factory
+claim=./.fabro/workflows/shared/claim
+hex() { od -An -tx1 -N32 /dev/urandom | tr -d ' \n'; }
+log() { echo "$(date -u +%T) $*"; }
+
+if [[ "${1:-}" == --setup ]]; then
+    mkdir -p "$FABRO_HOME"
+    umask 077
+    printf 'SESSION_SECRET=%s\nFABRO_DEV_TOKEN=fabro_dev_%s\nFABRO_NO_UPGRADE_CHECK=1\n' \
+        "$(hex)" "$(hex)" > "$FABRO_HOME/runtime.env"
+    cat > "$FABRO_HOME/settings.toml" <<EOF
+_version = 1
+
+[cli.target]
+type = "unix"
+path = "$FABRO_HOME/fabro.sock"
+
+[server.auth]
+methods = ["dev-token"]
+
+[environments.local]
+provider = "local"
+EOF
+    git clone -q "git://$ORIGIN/factory.git" "$repo"
+    exit 0
+fi
+
+set -a; . "$FABRO_HOME/runtime.env"; set +a
+until fabro auth login --dev-token "$FABRO_DEV_TOKEN" >/dev/null 2>&1; do sleep 2; done
+cd "$repo"
+log "$BUILDER_NAME ready"
+while true; do
+    if ! { git fetch -q origin main && git reset -q --hard origin/main; }; then
+        log "cannot reach origin"; sleep 5; continue
+    fi
+    ( while sleep $(( CLAIM_MINUTES * 20 )); do "$claim" renew-host "$BUILDER_NAME" "$CLAIM_MINUTES"; done ) &
+    renewer=$!
+    out=$(fabro run .fabro/workflows/build-task/workflow.toml --target-from "$repo" \
+              --environment local --label "builder=$BUILDER_NAME" 2>&1)
+    kill "$renewer" 2>/dev/null; wait "$renewer" 2>/dev/null
+    "$claim" release-host "$BUILDER_NAME"
+    run=$(sed -nE 's/^Run: +([0-9A-Z]+)$/\1/p' <<<"$out" | tail -1)
+    status=$(sed -nE 's/^Status: +(.*)$/\1/p' <<<"$out" | tail -1)
+    if grep -q 'Build the task' <<<"$out"; then
+        log "run $run ${status:-?}: $(grep -E '^ *[✓✗]' <<<"$out" | grep -vE ' (start|exit) ' |
+            sed -E 's/^ *//; s/ +[0-9.]+(ms|s|m[0-9]+s)$//' | paste -sd',')"
+    else
+        [[ "$status" == SUCCEEDED ]] || log "run ${run:-?} ${status:-failed to start}: $(tail -3 <<<"$out" | paste -sd' ')"
+        sleep "$IDLE_SECONDS"
+    fi
+done

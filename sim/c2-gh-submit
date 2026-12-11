@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# The planner, on this host (as a developer would submit): one build-gh run
+# per task (or those named) against the GitHub target, on the coordinator.
+# The CLI resolves the branch with this host's Git credentials; workers clone
+# and push with tokens from the coordinator (sim/c2-github).
+#   C2_GH_REPO=OWNER/REPO sim/c2-gh-submit [NN...]
+set -euo pipefail
+. "$(dirname "$0")/config"
+repo=${C2_GH_REPO:?set C2_GH_REPO=OWNER/REPO, the target repository (sim/c2-gh-seed makes one)}
+c2_login
+cd "$REPO_DIR"
+tasks=${*:-$(ls tasks | sed -n 's/\.md$//p')}
+for t in $tasks; do
+    id=$(c2_cli run .fabro/workflows/build-gh/workflow.toml --target "$repo@main" \
+        --environment docker-scm --goal "tasks/$t.md" --label "task=$t" --detach 2>&1 | tail -1)
+    echo "task $t -> run $id"
+done

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Delete the simulation's VMs and their disks. Keeps the base image and pool,
+# so the next sim/up skips the download; --all removes those too.
+set -euo pipefail
+. "$(dirname "$0")/config"
+for vm in $(virsh list --all --name | grep -E "^$PREFIX-"); do
+    virsh -q destroy "$vm" 2>/dev/null || true
+    virsh -q undefine "$vm" --remove-all-storage >/dev/null
+    echo "Deleted $vm."
+done
+if [[ "${1:-}" == --all ]] && virsh pool-info "$POOL" >/dev/null 2>&1; then
+    virsh -q vol-delete "$BASE_VOL" --pool "$POOL" 2>/dev/null || true
+    virsh -q pool-destroy "$POOL"; virsh -q pool-delete "$POOL"; virsh -q pool-undefine "$POOL"
+    echo "Deleted the $POOL pool and base image."
+fi

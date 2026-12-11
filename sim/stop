@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Stop the trigger loop on every builder (or those named). A build in
+# progress is cut off; its claim expires after CLAIM_MINUTES.
+set -euo pipefail
+. "$(dirname "$0")/config"
+vms=("$@"); (( ${#vms[@]} )) || mapfile -t vms < <(builders)
+for vm in "${vms[@]}"; do on "$vm" 'sudo systemctl disable --now factory-builder' & done
+wait
+echo "Stopped: ${vms[*]}"

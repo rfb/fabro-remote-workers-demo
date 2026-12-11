@@ -1,0 +1,107 @@
+# Settings for the local-VM simulation, sourced by the sim/ scripts.
+# Override any of the ${VAR:-default} values from the environment, e.g.
+#   BUILDERS=6 WORK_SCALE=2 sim/up
+# Builder settings are written into each VM at `sim/up`; `sim/tune` changes
+# them on running builders.
+
+SIM_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO_DIR=$(dirname "$SIM_DIR")
+STATE=$SIM_DIR/.state
+mkdir -p "$STATE"
+
+export LIBVIRT_DEFAULT_URI=${LIBVIRT_DEFAULT_URI:-qemu:///system}
+NETWORK=${NETWORK:-default}
+POOL=fabro-sim
+POOL_DIR=/var/lib/libvirt/images/fabro-sim
+BASE_IMAGE_URL=https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
+BASE_VOL=debian-13-base.qcow2
+PREFIX=fsim
+ORIGIN_VM=$PREFIX-origin
+
+# The Fabro fork with the remote-workers branch, checked out next to this
+# repo by default (see README), and the binary built from it. Debian 13 VMs
+# run it as is (it needs glibc 2.39+).
+FABRO_SRC=${FABRO_SRC:-$(cd "$REPO_DIR/.." && pwd)/fabro}
+C2_FABRO_BIN=${C2_FABRO_BIN:-$FABRO_SRC/target/debug/fabro}
+# The binary experiment 1 (sim/up, claims) copies to its builders: any
+# Fabro build works; it was run with the 0.423 nightly.
+FABRO_BIN=${FABRO_BIN:-$C2_FABRO_BIN}
+
+BUILDERS=${BUILDERS:-4}
+BUILDER_CPUS=${BUILDER_CPUS:-1}
+BUILDER_MEM=${BUILDER_MEM:-1536}
+
+# Written to /etc/factory-builder.env on each builder.
+CLAIM_MINUTES=${CLAIM_MINUTES:-3}   # a lease outlives a dead builder this long
+WORK_SCALE=${WORK_SCALE:-1}         # multiplies each task's Work-seconds
+FAIL_RATE=${FAIL_RATE:-0}           # percent of builds that fail on purpose
+IDLE_SECONDS=${IDLE_SECONDS:-15}    # a builder's pause after finding no work
+
+KEY=$STATE/id_ed25519
+SSH_OPTS=(-i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5)
+
+die() { echo "$*" >&2; exit 1; }
+builders() { virsh list --all --name | grep -E "^$PREFIX-b[0-9]+$" | sort -V; }
+vm_ip() {
+    virsh domifaddr "$1" --source lease 2>/dev/null |
+        awk '/ipv4/ {split($4, a, "/"); print a[1]; exit}'
+}
+wait_ip() {
+    local ip i
+    for i in $(seq 120); do ip=$(vm_ip "$1"); [[ -n "$ip" ]] && { echo "$ip"; return; }; sleep 2; done
+    die "$1 got no IP address"
+}
+on() { local vm=$1; shift; ssh "${SSH_OPTS[@]}" "sim@$(vm_ip "$vm")" "$@"; }
+wait_ssh() {
+    local i
+    for i in $(seq 150); do on "$1" true 2>/dev/null && return; sleep 2; done
+    die "no SSH to $1"
+}
+wait_cloud_init() { on "$1" 'cloud-init status --wait >/dev/null; cloud-init status' ; }
+origin_url() { echo "ssh://sim@$(vm_ip "$ORIGIN_VM")/srv/git/factory.git"; }
+export GIT_SSH_COMMAND="ssh ${SSH_OPTS[*]}"
+
+# cloud-init's user for every simulation VM, with this simulation's SSH key.
+user_block() {
+    cat <<EOF
+users:
+  - name: sim
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_authorized_keys: ["$(cat "$KEY.pub")"]
+EOF
+}
+# A video device is required: without one the Debian cloud image reboots
+# in a loop straight after GRUB.
+make_vm() { # NAME MEM CPUS USER-DATA
+    local seed=$STATE/$1.seed
+    rm -rf "$seed"; mkdir -p "$seed"
+    cp "$4" "$seed/user-data"
+    printf 'instance-id: %s\nlocal-hostname: %s\n' "$1-$(date +%s)" "$1" > "$seed/meta-data"
+    rm -f "$POOL_DIR/$1-seed.iso"
+    xorriso -as mkisofs -quiet -o "$POOL_DIR/$1-seed.iso" -V cidata -J -r \
+        "$seed/user-data" "$seed/meta-data" 2>/dev/null
+    virsh -q pool-refresh "$POOL"
+    virsh -q vol-create-as "$POOL" "$1.qcow2" 10G --format qcow2 \
+        --backing-vol "$BASE_VOL" --backing-vol-format qcow2
+    virt-install -q --name "$1" --memory "$2" --vcpus "$3" --import \
+        --osinfo debian13 --disk "vol=$POOL/$1.qcow2,bus=virtio" \
+        --disk "vol=$POOL/$1-seed.iso,device=cdrom" \
+        --network "network=$NETWORK,model=virtio" --graphics none --video virtio \
+        --noautoconsole
+}
+
+
+# --- C2 (pull workers) on VMs: sim/c2-* --------------------------------------
+C2_COORD=$PREFIX-coord
+C2_PORT=32377
+c2_url() { echo "http://$(vm_ip "$C2_COORD"):$C2_PORT"; }
+# The Fabro CLI on this host, against the coordinator, as its operator.
+c2_cli() {
+    FABRO_HOME=$STATE/c2-home FABRO_NO_UPGRADE_CHECK=1 FABRO_SERVER=$(c2_url) \
+        "$C2_FABRO_BIN" "$@"
+}
+c2_login() {
+    mkdir -p "$STATE/c2-home"
+    c2_cli auth login --dev-token "$(cat "$STATE/c2-dev-token")" >/dev/null 2>&1
+}

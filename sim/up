@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# Bring up the simulated distributed factory on local libvirt VMs:
+#   fsim-origin   stands in for GitHub: a bare repo served by git daemon
+#                 (git://, push enabled) and the Fabro binary over HTTP
+#   fsim-bN       builders: each runs its own Fabro server (local sandbox:
+#                 the VM is the isolation boundary) and a trigger loop that
+#                 runs build-task until no task is left
+# Builders share nothing but the origin repo; claims/task-NN refs keep two
+# builders off the same task. Builders start idle: run sim/start.
+#
+#   sim/up [BUILDERS]       default 4; adds builders if some already exist
+set -euo pipefail
+. "$(dirname "$0")/config"
+n=${1:-$BUILDERS}
+[[ -x "$FABRO_BIN" ]] || die "No Fabro binary at $FABRO_BIN (set FABRO_BIN)."
+[[ -f "$KEY" ]] || ssh-keygen -q -t ed25519 -N '' -C fabro-sim -f "$KEY"
+pub=$(cat "$KEY.pub")
+
+# A storage pool libvirt creates, owned by this user, so no sudo is needed.
+if ! virsh pool-info "$POOL" >/dev/null 2>&1; then
+    cat > "$STATE/pool.xml" <<EOF
+<pool type='dir'><name>$POOL</name><target><path>$POOL_DIR</path>
+<permissions><mode>0755</mode><owner>$(id -u)</owner><group>$(id -g)</group></permissions>
+</target></pool>
+EOF
+    virsh -q pool-define "$STATE/pool.xml"
+    virsh -q pool-build "$POOL"
+    virsh -q pool-start "$POOL"
+fi
+if [[ ! -f "$POOL_DIR/$BASE_VOL" ]]; then
+    echo "Downloading the Debian 13 cloud image..."
+    curl -fL --progress-bar -o "$POOL_DIR/$BASE_VOL.part" "$BASE_IMAGE_URL"
+    mv "$POOL_DIR/$BASE_VOL.part" "$POOL_DIR/$BASE_VOL"
+    virsh -q pool-refresh "$POOL"
+fi
+
+# --- origin ---------------------------------------------------------------
+if ! virsh dominfo "$ORIGIN_VM" >/dev/null 2>&1; then
+    ud=$STATE/origin.user-data
+    cat > "$ud" <<EOF
+#cloud-config
+hostname: $ORIGIN_VM
+$(user_block)
+packages: [git]
+write_files:
+  - path: /etc/systemd/system/git-daemon.service
+    content: |
+      [Unit]
+      Description=git daemon: the simulated GitHub
+      After=network-online.target
+      [Service]
+      User=sim
+      ExecStart=/usr/bin/git daemon --reuseaddr --export-all --enable=receive-pack --base-path=/srv/git /srv/git
+      Restart=always
+      [Install]
+      WantedBy=multi-user.target
+  - path: /etc/systemd/system/files-http.service
+    content: |
+      [Unit]
+      Description=Serve /srv/files (the Fabro binary) to builders
+      [Service]
+      User=sim
+      ExecStart=/usr/bin/python3 -m http.server 8080 --directory /srv/files
+      Restart=always
+      [Install]
+      WantedBy=multi-user.target
+runcmd:
+  - mkdir -p /srv/git /srv/files
+  - git init -q --bare -b main /srv/git/factory.git
+  - chown -R sim:sim /srv/git /srv/files
+  - systemctl daemon-reload
+  - systemctl enable --now git-daemon files-http
+EOF
+    echo "Creating $ORIGIN_VM..."
+    make_vm "$ORIGIN_VM" 1024 1 "$ud"
+fi
+wait_ip "$ORIGIN_VM" >/dev/null
+wait_ssh "$ORIGIN_VM"
+wait_cloud_init "$ORIGIN_VM"
+origin_ip=$(vm_ip "$ORIGIN_VM")
+sum=$(sha256sum < "$FABRO_BIN" | cut -d' ' -f1)
+if [[ $(on "$ORIGIN_VM" 'sha256sum < /srv/files/fabro 2>/dev/null' | cut -d' ' -f1) != "$sum" ]]; then
+    echo "Copying the Fabro binary to $ORIGIN_VM..."
+    scp -q "${SSH_OPTS[@]}" "$FABRO_BIN" "sim@$origin_ip:/srv/files/fabro"
+fi
+on "$ORIGIN_VM" 'git -C /srv/git/factory.git rev-parse -q --verify main >/dev/null' ||
+    "$SIM_DIR/seed"
+
+# --- builders -------------------------------------------------------------
+new=()
+for i in $(seq "$n"); do
+    vm=$PREFIX-b$i
+    virsh dominfo "$vm" >/dev/null 2>&1 && continue
+    ud=$STATE/$vm.user-data
+    cat > "$ud" <<EOF
+#cloud-config
+hostname: $vm
+$(user_block)
+packages: [git, curl]
+write_files:
+  - path: /etc/factory-builder.env
+    content: |
+      BUILDER_NAME=$vm
+      ORIGIN=$origin_ip
+      CLAIM_MINUTES=$CLAIM_MINUTES
+      WORK_SCALE=$WORK_SCALE
+      FAIL_RATE=$FAIL_RATE
+      IDLE_SECONDS=$IDLE_SECONDS
+  - path: /usr/local/bin/builder-loop
+    permissions: '0755'
+    encoding: b64
+    content: $(base64 -w0 "$SIM_DIR/builder-loop")
+  - path: /etc/systemd/system/fabro-server.service
+    content: |
+      [Unit]
+      Description=This builder's own Fabro server
+      After=network-online.target
+      [Service]
+      User=sim
+      Environment=FABRO_HOME=/home/sim/.fabro
+      EnvironmentFile=/home/sim/.fabro/runtime.env
+      ExecStart=/usr/local/bin/fabro server start --foreground --bind /home/sim/.fabro/fabro.sock --storage-dir /home/sim/.fabro/storage --config /home/sim/.fabro/settings.toml
+      Restart=always
+      RestartSec=5
+      [Install]
+      WantedBy=multi-user.target
+  - path: /etc/systemd/system/factory-builder.service
+    content: |
+      [Unit]
+      Description=Builder trigger loop: run build-task while tasks remain
+      After=fabro-server.service
+      Requires=fabro-server.service
+      [Service]
+      User=sim
+      WorkingDirectory=/home/sim
+      ExecStart=/usr/local/bin/builder-loop
+      Restart=always
+      RestartSec=5
+      [Install]
+      WantedBy=multi-user.target
+runcmd:
+  - curl -fsS -o /usr/local/bin/fabro http://$origin_ip:8080/fabro
+  - chmod 0755 /usr/local/bin/fabro
+  - sudo -u sim /usr/local/bin/builder-loop --setup
+  - systemctl daemon-reload
+  - systemctl enable --now fabro-server
+EOF
+    echo "Creating $vm..."
+    make_vm "$vm" "$BUILDER_MEM" "$BUILDER_CPUS" "$ud"
+    new+=("$vm")
+done
+for vm in "${new[@]}"; do
+    wait_ip "$vm" >/dev/null
+    wait_ssh "$vm"
+    printf '%s: %s\n' "$vm" "$(wait_cloud_init "$vm" | tail -1)"
+done
+echo
+echo "Origin: git://$origin_ip/factory.git  (from the host: $(origin_url))"
+echo "Builders: $(builders | paste -sd' ')"
+echo "Next: sim/start, then watch sim/status."

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Boot preempted builders again (all shut-off builders, or those named). The
+# trigger loop starts at boot if it was started before.
+set -euo pipefail
+. "$(dirname "$0")/config"
+vms=("$@"); (( ${#vms[@]} )) || mapfile -t vms < <(virsh list --name --state-shutoff | grep -E "^$PREFIX-b[0-9]+$")
+for vm in "${vms[@]}"; do virsh -q start "$vm" && echo "Booted $vm."; done

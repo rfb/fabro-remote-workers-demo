@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Follow the trigger loops' logs: one builder, or all of them interleaved.
+set -euo pipefail
+. "$(dirname "$0")/config"
+vms=("$@"); (( ${#vms[@]} )) || mapfile -t vms < <(virsh list --name | grep -E "^$PREFIX-b[0-9]+$")
+for vm in "${vms[@]}"; do
+    on "$vm" 'journalctl -u factory-builder -f -n 20 -o cat' | sed -u "s/^/$vm  /" &
+done
+wait

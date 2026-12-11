@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Start the C2 test: one Fabro server in pull mode (it starts no workers),
+# a bare origin repo with tasks/, and N worker agents, each with its own
+# directory and Fabro home and no access to the server's storage.
+#   c2/up [AGENTS]     default 3
+set -euo pipefail
+. "$(dirname "$0")/env"
+n=${1:-3}
+[[ -x $F ]] || die "No Fabro binary at $F (build the fork: see README, or set C2_FABRO_BIN)."
+"$C2_DIR/down" >/dev/null 2>&1 || true
+rm -rf "$STATE"; mkdir -p "$STATE/server/home" "$STATE/agents"
+
+# Origin and the checkout runs target (a folder target; same machine).
+git init -q --bare -b main "$STATE/origin.git"
+git clone -q "$STATE/origin.git" "$STATE/checkout" 2>/dev/null
+(cd "$REPO_DIR" && tar --exclude=__pycache__ -cf - tasks .fabro) | tar -xf - -C "$STATE/checkout"
+git -C "$STATE/checkout" add -A
+git -C "$STATE/checkout" -c user.name=planner -c user.email=planner@factory.invalid commit -qm "Planner: tasks"
+git -C "$STATE/checkout" push -q origin main
+
+# The server: pull mode, short leases so a lost agent shows up quickly.
+hex() { od -An -tx1 -N32 /dev/urandom | tr -d ' \n'; }
+token=fabro_dev_$(hex)
+cat > "$STATE/server/home/settings.toml" <<EOF
+_version = 1
+
+[cli.target]
+type = "http"
+url = "$URL"
+
+[server.auth]
+methods = ["dev-token"]
+
+[environments.local]
+provider = "local"
+EOF
+printf '%s\n' "$token" > "$STATE/dev-token"
+(
+    export FABRO_HOME=$STATE/server/home SESSION_SECRET=$(hex) FABRO_DEV_TOKEN=$token
+    export FABRO_WORKER_RUNTIME=pull FABRO_WORKER_LEASE_TTL_SECS=$LEASE_TTL
+    exec "$F" server start --foreground --bind "127.0.0.1:$PORT" \
+        --storage-dir "$STATE/server/storage" --config "$STATE/server/home/settings.toml" \
+        --max-concurrent-runs 20
+) > "$STATE/server.log" 2>&1 &
+echo $! > "$STATE/server.pid"
+for _ in $(seq 60); do curl -fs "$URL/health" >/dev/null 2>&1 && break; sleep 0.5; done
+curl -fs "$URL/health" >/dev/null || die "server did not start; see $STATE/server.log"
+FABRO_HOME=$STATE/server/home "$F" auth login --server "$URL" --dev-token "$token" >/dev/null
+
+# The agents.
+for i in $(seq "$n"); do "$C2_DIR/agent" "a$i"; done
+echo "Server $URL (pull, lease TTL ${LEASE_TTL}s), agents: $(ls "$STATE/agents" | paste -sd' ')"
+echo "Next: c2/submit, then c2/status."

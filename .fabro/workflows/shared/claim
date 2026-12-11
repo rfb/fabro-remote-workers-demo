@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Cross-server leases on origin, for builders that share nothing but Git.
+# A claim is the branch claims/KEY; its commit message records who holds it
+# (builder host and Fabro run) and when it expires. Creating a ref is atomic,
+# so of two builders taking the same claim exactly one wins. An expired claim
+# (its builder died or was preempted) may be taken over with a lease, so two
+# builders taking over the same expired claim also cannot both win.
+#
+#   claim take KEY MINUTES       exit 0 if this builder now holds KEY
+#   claim renew-host HOST MIN    extend every claim HOST holds (the builder's
+#                                trigger loop calls this while a run is live)
+#   claim release KEY            give KEY up (only if this builder holds it)
+#   claim release-host HOST      give up every claim HOST holds (its trigger
+#                                loop calls this when no run is live there)
+#   claim list                   KEY HOLDER-HOST RUN SECONDS-LEFT, one per line
+#
+# Every claim names its builder HOST, and only that
+# host renews or deletes it: a server never judges another server's runs.
+set -uo pipefail
+cd "$(git rev-parse --show-toplevel)"
+. ./.fabro/workflows/shared/builder-env
+cmd=${1:?usage: claim take KEY MIN | renew-host HOST MIN | release KEY | list}
+host=$BUILDER_NAME
+run=${FABRO_RUN_ID:-$(git rev-parse --abbrev-ref HEAD 2>/dev/null | sed -n 's#^fabro/run/##p')}
+export GIT_AUTHOR_NAME=builder GIT_AUTHOR_EMAIL=builder@factory.invalid
+export GIT_COMMITTER_NAME=builder GIT_COMMITTER_EMAIL=builder@factory.invalid
+
+ref() { echo "refs/heads/claims/$1"; }
+new_claim() { # KEY MINUTES HOLDER RUN
+    local until=$(( $(date +%s) + $2 * 60 ))
+    git commit-tree "$(git hash-object -w -t tree /dev/null)" \
+        -m "claim $1 until $until by $3 run ${4:-none}"
+}
+# Print "SHA SUBJECT" of the claim on origin, or fail if there is none.
+current() {
+    git fetch -q origin "+$(ref "$1"):refs/claims/$1" 2>/dev/null || return 1
+    local sha
+    sha=$(git rev-parse "refs/claims/$1")
+    echo "$sha $(git log -1 --format=%s "$sha")"
+}
+field() { sed -nE "s/.* $1 ([^ ]+).*/\1/p" <<<"$2"; }
+
+case "$cmd" in
+  take)
+    key=${2:?KEY}; min=${3:?MINUTES}
+    sha=$(new_claim "$key" "$min" "$host" "$run")
+    git push -q origin "$sha:$(ref "$key")" 2>/dev/null && exit 0
+    read -r held subject < <(current "$key") || exit 1
+    if (( $(field until "$subject") < $(date +%s) )); then
+        if git push -q --force-with-lease="$(ref "$key"):$held" origin "$sha:$(ref "$key")" 2>/dev/null; then
+            echo "Took over the expired claim on $key from $(field by "$subject")."
+            exit 0
+        fi
+    fi
+    exit 1 ;;
+  renew-host)
+    h=${2:?HOST}; min=${3:?MINUTES}
+    git ls-remote origin 'refs/heads/claims/*' | while read -r held r; do
+        key=${r##*/}
+        git fetch -q origin "+$r:refs/claims/$key" 2>/dev/null || continue
+        subject=$(git log -1 --format=%s "$held")
+        [[ $(field by "$subject") == "$h" ]] || continue
+        sha=$(new_claim "$key" "$min" "$h" "$(field run "$subject")")
+        git push -q --force-with-lease="$r:$held" origin "$sha:$r" 2>/dev/null &&
+            echo "Renewed $key for $h."
+    done ;;
+  release)
+    key=${2:?KEY}
+    read -r held subject < <(current "$key") || exit 0
+    [[ $(field by "$subject") == "$host" ]] || { echo "$key is held by $(field by "$subject"), not $host" >&2; exit 1; }
+    git push -q --force-with-lease="$(ref "$key"):$held" origin ":$(ref "$key")" 2>/dev/null || true ;;
+  release-host)
+    h=${2:?HOST}
+    git ls-remote origin 'refs/heads/claims/*' | while read -r held r; do
+        key=${r##*/}
+        git fetch -q origin "+$r:refs/claims/$key" 2>/dev/null || continue
+        [[ $(field by "$(git log -1 --format=%s "$held")") == "$h" ]] || continue
+        git push -q --force-with-lease="$r:$held" origin ":$r" 2>/dev/null &&
+            echo "Released $key, left behind by a run on $h that ended without releasing it."
+    done ;;
+  list)
+    now=$(date +%s)
+    git ls-remote origin 'refs/heads/claims/*' | while read -r held r; do
+        key=${r##*/}
+        git fetch -q origin "+$r:refs/claims/$key" 2>/dev/null || continue
+        subject=$(git log -1 --format=%s "$held")
+        echo "$key $(field by "$subject") $(field run "$subject") $(( $(field until "$subject") - now ))"
+    done ;;
+  *) echo "unknown command: $cmd" >&2; exit 2 ;;
+esac

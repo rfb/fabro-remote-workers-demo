@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Pick the lowest-numbered task in tasks/ that is ready, not done (no
+# results/task-NN branch on origin) and not claimed by another builder, and
+# claim it. Writes .build/target; the last line routes the workflow
+# (output_schema="routing"): has_work=false ends the run with no changes.
+# Every builder tries the same order, so contention is the normal case: the
+# atomic claim decides, and losers move on to the next task.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+. ./.fabro/workflows/shared/builder-env
+claim=./.fabro/workflows/shared/claim
+lease=${CLAIM_MINUTES:-5}
+mkdir -p .build
+done=$(git ls-remote origin 'refs/heads/results/task-*' | sed -E 's#.*/task-##')
+for f in tasks/[0-9]*.md; do
+    n=$(basename "$f" .md)
+    grep -qx 'Status: ready' "$f" || continue
+    grep -qx "$n" <<<"$done" && continue
+    if "$claim" take "task-$n" "$lease"; then
+        echo "$n" > .build/target
+        echo "$BUILDER_NAME claimed task $n."
+        echo '{"context_updates": {"has_work": true}}'
+        exit 0
+    fi
+    echo "Task $n is claimed by another builder."
+done
+echo "No unclaimed ready task."
+echo '{"context_updates": {"has_work": false}}'

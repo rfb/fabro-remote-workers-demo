@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# The planner, on the coordinator: one build-one run per task (or those
+# named), each naming its task in the goal.
+#   sim/c2-submit [NN...]
+set -euo pipefail
+. "$(dirname "$0")/config"
+on "$PREFIX-coord" "export tasks='$*' FABRO_NO_UPGRADE_CHECK=1
+    cd ~/factory && git pull -q --ff-only
+    for t in \${tasks:-\$(ls tasks | sed -n 's/\.md\$//p')}; do
+        id=\$(fabro run .fabro/workflows/build-one/workflow.toml \
+            --target-from /home/sim/factory --environment local --goal tasks/\$t.md \
+            --label task=\$t --detach 2>&1 | tail -1)
+        echo \"task \$t -> run \$id\"
+    done"

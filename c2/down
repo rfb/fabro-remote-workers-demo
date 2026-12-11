@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Stop the C2 test's agents (and their workers) and server. Keeps .state/.
+set -uo pipefail
+. "$(dirname "$0")/env"
+for p in "$STATE"/agents/*/agent.pid; do
+    [[ -f $p ]] || continue
+    pid=$(cat "$p")
+    kill -CONT "$pid" 2>/dev/null
+    kill "$pid" 2>/dev/null
+done
+# Workers lead their own process groups; stop any left behind.
+pkill -f -- "__run-worker --server $URL" 2>/dev/null
+if [[ -f $STATE/server.pid ]]; then
+    kill "$(cat "$STATE/server.pid")" 2>/dev/null
+    rm -f "$STATE/server.pid"
+fi
+echo "Stopped."

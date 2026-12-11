@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# What the origin says: each task's state, who built or holds it, duplicate
+# builds, and how well the builders parallelised. Read-only.
+#   watch -n5 sim/status
+set -euo pipefail
+. "$(dirname "$0")/config"
+m=$STATE/mirror.git
+[[ -d $m ]] || git init -q --bare "$m"
+git -C "$m" fetch -q --prune "$(origin_url)" '+refs/heads/*:refs/heads/*'
+g() { git -C "$m" "$@"; }
+field() { sed -nE "s/.* $1 ([^ ]+).*/\1/p" <<<"$2"; }
+now=$(date +%s)
+
+printf '%-5s %-9s %-10s %-6s %s\n' TASK STATE BUILDER BUILDS DETAIL
+total=0 done=0 dups=0 work=0 first= last=
+declare -A per
+for t in $(g ls-tree --name-only main tasks/ | sed -nE 's#tasks/([0-9]+)\.md#\1#p'); do
+    total=$((total + 1))
+    secs=$(g show "main:tasks/$t.md" | sed -nE 's/^Work-seconds: ([0-9]+)$/\1/p')
+    builds=$(g for-each-ref --format=x "refs/heads/log/task-$t/" | wc -l)
+    (( builds > 1 )) && dups=$((dups + builds - 1))
+    if g rev-parse -q --verify "results/task-$t" >/dev/null; then
+        done=$((done + 1))
+        r=$(g show "results/task-$t:results-$t.txt")
+        b=$(sed -n 's/^builder //p' <<<"$r"); s=$(sed -n 's/^started //p' <<<"$r"); f=$(sed -n 's/^finished //p' <<<"$r")
+        per[$b]=$(( ${per[$b]:-0} + 1 )); work=$((work + f - s))
+        [[ -z $first || $s -lt $first ]] && first=$s
+        [[ -z $last || $f -gt $last ]] && last=$f
+        printf '%-5s %-9s %-10s %-6s %s\n' "$t" done "$b" "$builds" "$((f - s))s, finished $(date -d "@$f" +%T)"
+    elif c=$(g log -1 --format=%s "claims/task-$t" 2>/dev/null); then
+        left=$(( $(field until "$c") - now ))
+        state=claimed; (( left < 0 )) && state=expired
+        printf '%-5s %-9s %-10s %-6s %s\n' "$t" "$state" "$(field by "$c")" "$builds" "run $(field run "$c"), lease ${left}s"
+    else
+        printf '%-5s %-9s %-10s %-6s %s\n' "$t" ready - "$builds" "${secs}s of work"
+    fi
+done
+
+echo
+echo "Done $done/$total; duplicate builds: $dups"
+if [[ -n $first ]]; then
+    span=$((last - first))
+    echo "Makespan ${span}s for ${work}s of build time (speed-up $(awk "BEGIN {printf \"%.1f\", $work / ($span ? $span : 1)}")x)"
+    for b in $(printf '%s\n' "${!per[@]}" | sort -V); do printf '  %s built %s\n' "$b" "${per[$b]}"; done
+fi
+echo
+echo "Builders:"
+for vm in $(builders); do
+    st=$(virsh domstate "$vm" 2>/dev/null)
+    loop=-
+    if [[ $st == running ]]; then
+        loop=$(on "$vm" 'systemctl is-active factory-builder; true' 2>/dev/null)
+        loop=${loop:-unreachable}
+    fi
+    printf '  %-10s %-9s loop %s\n' "$vm" "$st" "$loop"
+done

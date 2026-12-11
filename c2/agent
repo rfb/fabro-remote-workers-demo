@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Start one worker agent: its own Fabro home (logged in to the server as an
+# operator) and its own directory. It never sees the server's storage.
+#   c2/agent NAME [CAPACITY]
+set -euo pipefail
+. "$(dirname "$0")/env"
+name=${1:?usage: c2/agent NAME [CAPACITY]}
+dir=$STATE/agents/$name
+mkdir -p "$dir/home"
+export FABRO_HOME=$dir/home
+"$F" auth login --server "$URL" --dev-token "$(cat "$STATE/dev-token")" >/dev/null
+nohup "$F" worker-agent --server "$URL" --name "$name" --dir "$dir" --capacity "${2:-1}" \
+    >> "$dir/agent.log" 2>&1 &
+echo $! > "$dir/agent.pid"
+echo "Agent $name started (pid $!)."

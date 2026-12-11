@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# The build failed: give the claim up so another builder may try the task.
+cd "$(git rev-parse --show-toplevel)"
+. ./.fabro/workflows/shared/builder-env
+n=$(cat .build/target 2>/dev/null) || exit 0
+./.fabro/workflows/shared/claim release "task-$n"
+echo "Released task $n after a failed build."

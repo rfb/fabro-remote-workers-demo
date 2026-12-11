@@ -1,0 +1,7 @@
+[workflow]
+graph = "workflow.fabro"
+
+# Script stages only: the simulation needs no LLM and opens no pull request;
+# finish publishes the result as a results/task-NN branch. To make a task
+# real, add an agent stage (a coding agent) and give the builders
+# provider logins.

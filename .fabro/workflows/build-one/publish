@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Push the result: results/task-NN (atomic create; a second build of the same
+# task is reported, not hidden) and log/task-NN/HOST-TIME for every build.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+. ./.fabro/workflows/shared/builder-env
+n=$(cat .build/target)
+export GIT_AUTHOR_NAME=builder GIT_AUTHOR_EMAIL=builder@factory.invalid
+export GIT_COMMITTER_NAME=builder GIT_COMMITTER_EMAIL=builder@factory.invalid
+git fetch -q origin main
+blob=$(git hash-object -w "results/$n.txt")
+tree=$( (git ls-tree origin/main; printf '100644 blob %s\tresults-%s.txt\n' "$blob" "$n") | git mktree)
+sha=$(git commit-tree "$tree" -p origin/main -m "Task $n built by $BUILDER_NAME")
+git push -q origin "$sha:refs/heads/log/task-$n/$BUILDER_NAME-$(date +%s%N)"
+if git push -q origin "$sha:refs/heads/results/task-$n" 2>/dev/null; then
+    echo "Published results/task-$n."
+else
+    echo "DUPLICATE: results/task-$n already exists."
+fi

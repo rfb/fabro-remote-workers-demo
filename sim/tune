@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Change a builder setting on every running builder, e.g.
+#   sim/tune FAIL_RATE=20 WORK_SCALE=2
+# Stage scripts read it on their next run; the trigger loop on its restart.
+set -euo pipefail
+. "$(dirname "$0")/config"
+(( $# )) || die "usage: sim/tune KEY=VALUE..."
+for kv in "$@"; do
+    [[ "$kv" =~ ^(CLAIM_MINUTES|WORK_SCALE|FAIL_RATE|IDLE_SECONDS)=[0-9]+$ ]] || die "not a setting: $kv"
+done
+for vm in $(virsh list --name | grep -E "^$PREFIX-b[0-9]+$"); do
+    for kv in "$@"; do
+        on "$vm" "sudo sed -i 's/^${kv%%=*}=.*/$kv/' /etc/factory-builder.env"
+    done
+    on "$vm" 'systemctl is-active -q factory-builder && sudo systemctl restart factory-builder || true'
+    echo "$vm: $*"
+done

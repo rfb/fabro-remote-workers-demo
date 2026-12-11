@@ -1,0 +1,12 @@
+digraph BuildOne {
+    graph [goal="tasks/01.md", on_failure="exit"]
+
+    start [shape=Mdiamond]
+    exit [shape=Msquare]
+
+    pick [shape=parallelogram, label="Read the task named by the goal", max_visits=1, max_retries=0, script="./.fabro/workflows/build-one/pick {{ goal }}"]
+    work [shape=parallelogram, label="Build the task", max_visits=1, max_retries=0, timeout="3600s", script="./.fabro/workflows/build-task/work"]
+    publish [shape=parallelogram, label="Publish the result", max_visits=1, max_retries=0, goal_gate=true, script="./.fabro/workflows/build-one/publish"]
+
+    start -> pick -> work -> publish -> exit
+}

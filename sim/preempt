@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Simulate a Spot preemption: power a builder off with no warning (virsh
+# destroy). Its claim stops being renewed, expires after CLAIM_MINUTES, and
+# another builder takes the task over. `sim/revive NAME` boots it again.
+#   sim/preempt [NAME]     default: a random running builder
+set -euo pipefail
+. "$(dirname "$0")/config"
+vm=${1:-$(virsh list --name | grep -E "^$PREFIX-b[0-9]+$" | shuf -n1)}
+[[ -n "$vm" ]] || die "No running builder."
+virsh -q destroy "$vm"
+echo "Preempted $vm at $(date +%T)."

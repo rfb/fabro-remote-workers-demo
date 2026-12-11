@@ -1,0 +1,7 @@
+[workflow]
+graph = "workflow.fabro"
+
+# Git targets need a provider that clones: run with --environment docker-scm,
+# a docker environment on the server (image buildpack-deps:trixie-scm), so
+# each run clones its target from GitHub into a container on the worker's
+# machine.

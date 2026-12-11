@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# GitHub-target runs: each run's status (coordinator), the result its branch
+# holds (GitHub), duplicates per task, and the GitHub tokens the coordinator
+# minted, refused and revoked.
+#   C2_GH_REPO=OWNER/REPO sim/c2-gh-status
+set -euo pipefail
+. "$(dirname "$0")/config"
+repo=${C2_GH_REPO:?set C2_GH_REPO=OWNER/REPO}
+c2_login
+echo "== runs (coordinator) and results (GitHub run branches)"
+declare -A built
+while read -r id status goal; do
+    result=$(gh api "repos/$repo/contents/results?ref=fabro/run/$id" --jq '.[].name' 2>/dev/null) || result=
+    result=$(paste -sd' ' <<<"$result")
+    printf '  %s  %-9s %-12s %s\n' "$id" "$status" "$goal" "${result:--}"
+    for r in $result; do built[$r]=$(( ${built[$r]:-0} + 1 )); done
+done < <(c2_cli ps -a --json 2>/dev/null | python3 -c '
+import json, sys
+for r in sorted(json.load(sys.stdin), key=lambda r: r["run_id"]):
+    if r.get("workflow_slug") == "build-gh":
+        print(r["run_id"], r["status"]["kind"], r.get("goal") or "-")
+')
+dups=0
+for r in "${!built[@]}"; do (( built[$r] > 1 )) && dups=$((dups + built[$r] - 1)); done
+echo "Tasks built: ${#built[@]}; duplicate builds: $dups"
+echo
+echo "== GitHub tokens (coordinator log)"
+on "$C2_COORD" 'journalctl -u fabro-server -o cat --no-pager' | python3 -c '
+import re, sys, collections
+minted = collections.Counter(); refused = 0; revoked = issued = 0
+for line in sys.stdin:
+    if "Minted a GitHub token" in line:
+        m = re.search(r"repositories=(\S+) permissions=(\S+)", line)
+        minted[m.groups() if m else ("?", "?")] += 1
+    elif "Refused a worker" in line:
+        refused += 1
+    elif "Revoked the ended lease" in line:
+        m = re.search(r"revoked=(\d+) of=(\d+)", line)
+        if m: revoked += int(m.group(1)); issued += int(m.group(2))
+print(f"  minted {sum(minted.values())}, refused {refused}, revoked {revoked} of {issued}")
+for (repos, perms), n in minted.most_common():
+    print(f"  {n:4}  {repos} {perms}")
+'

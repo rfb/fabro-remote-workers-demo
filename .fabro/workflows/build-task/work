@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# The simulated build: sleep for the task's Work-seconds and write its result.
+# FAIL_RATE (percent, default 0) makes some builds fail, to test release.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+. ./.fabro/workflows/shared/builder-env
+n=$(cat .build/target)
+secs=$(sed -nE 's/^Work-seconds: ([0-9]+)$/\1/p' "tasks/$n.md")
+scale=${WORK_SCALE:-1}
+echo "Building task $n on $BUILDER_NAME for $((secs * scale))s."
+start=$(date +%s)
+sleep $((secs * scale))
+if (( RANDOM % 100 < ${FAIL_RATE:-0} )); then echo "Injected failure."; exit 1; fi
+mkdir -p results
+printf 'task %s\nbuilder %s\nstarted %s\nfinished %s\n' "$n" \
+    "$BUILDER_NAME" "$start" "$(date +%s)" > "results/$n.txt"
+cat "results/$n.txt"

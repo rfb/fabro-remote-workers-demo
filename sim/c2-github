@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# The coordinator's GitHub credentials. Workers never get the App's key:
+# with an App, the coordinator mints each worker a token scoped to its run
+# and revokes it when the run's lease ends.
+#   sim/c2-github app APP_ID SLUG KEY.pem   GitHub App (recommended)
+#   sim/c2-github token < token-file        a token (PAT), handed to workers
+#   sim/c2-github clear                     remove both
+# The App must be installed on the target repository.
+set -euo pipefail
+. "$(dirname "$0")/config"
+mode=${1:?usage: sim/c2-github app APP_ID SLUG KEY.pem | token | clear}
+settings() { # STRATEGY [APP_ID SLUG]: rewrite the coordinator's github block
+    local block="[server.integrations.github]\nstrategy = \"$1\""
+    [[ $1 == app ]] && block+="\napp_id = \"$2\"\nslug = \"$3\""
+    on "$C2_COORD" "f=~/.fabro/settings.toml
+        awk '/^\[server.integrations.github\]/{skip=1; next} /^\[/{skip=0} !skip' \$f > \$f.new
+        printf '\n$block\n' >> \$f.new && mv \$f.new \$f
+        sudo systemctl restart fabro-server
+        for i in \$(seq 60); do curl -fs http://127.0.0.1:$C2_PORT/health >/dev/null && exit 0; sleep 1; done
+        exit 1"
+}
+c2_login
+case $mode in
+    app)
+        app_id=${2:?APP_ID}; slug=${3:?SLUG}; key=${4:?KEY.pem}
+        [[ -r $key ]] || die "Cannot read $key."
+        settings app "$app_id" "$slug"
+        c2_login
+        c2_cli secret rm GITHUB_TOKEN >/dev/null 2>&1 || true
+        c2_cli secret set GITHUB_APP_PRIVATE_KEY --type file --value-stdin \
+            --description "GitHub App key; stays on the coordinator" < "$key" >/dev/null
+        echo "Coordinator uses GitHub App $slug ($app_id); its key stays on $C2_COORD."
+        ;;
+    token)
+        [[ -t 0 ]] && die "Pipe the token in: sim/c2-github token < token-file"
+        settings token
+        c2_login
+        c2_cli secret rm GITHUB_APP_PRIVATE_KEY >/dev/null 2>&1 || true
+        c2_cli secret set GITHUB_TOKEN --value-stdin \
+            --description "GitHub token handed to workers" >/dev/null
+        echo "Coordinator uses a token; every worker receives it."
+        ;;
+    clear)
+        c2_cli secret rm GITHUB_APP_PRIVATE_KEY >/dev/null 2>&1 || true
+        c2_cli secret rm GITHUB_TOKEN >/dev/null 2>&1 || true
+        settings token
+        echo "Coordinator has no GitHub credentials."
+        ;;
+    *) die "usage: sim/c2-github app APP_ID SLUG KEY.pem | token | clear" ;;
+esac

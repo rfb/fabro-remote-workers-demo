@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# C2 on VMs: runs as the coordinator's server sees them, results as origin
+# sees them, and each agent VM's state.
+set -euo pipefail
+. "$(dirname "$0")/config"
+echo "== runs ($PREFIX-coord)"
+on "$PREFIX-coord" 'FABRO_NO_UPGRADE_CHECK=1 fabro ps -a 2>&1 | head -30'
+echo
+echo "== results (origin)"
+m=$STATE/mirror.git
+[[ -d $m ]] || git init -q --bare "$m"
+git -C "$m" fetch -q --prune "$(origin_url)" '+refs/heads/*:refs/heads/*'
+done=0 dups=0
+for t in $(git -C "$m" ls-tree --name-only main tasks/ | sed -nE 's#tasks/([0-9]+)\.md#\1#p'); do
+    builds=$(git -C "$m" for-each-ref --format=x "refs/heads/log/task-$t/" | wc -l)
+    (( builds > 1 )) && dups=$((dups + builds - 1))
+    if r=$(git -C "$m" log -1 --format=%s "results/task-$t" 2>/dev/null); then
+        done=$((done + 1)); printf '  %s  %s\n' "$t" "$r"
+    else
+        printf '  %s  -\n' "$t"
+    fi
+done
+echo "Done $done; duplicate builds: $dups"
+echo
+echo "== agents"
+for vm in $(virsh list --all --name | grep -E "^$PREFIX-a[0-9]+$" | sort -V); do
+    st=$(virsh domstate "$vm")
+    detail=-
+    if [[ $st == running ]]; then
+        detail=$(on "$vm" 'journalctl -u fabro-agent -o cat -n 1 --no-pager' 2>/dev/null | cut -c1-100)
+    fi
+    printf '  %-9s %-9s %s\n' "$vm" "$st" "${detail:-unreachable}"
+done

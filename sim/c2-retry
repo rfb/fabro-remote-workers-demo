@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Retry a finished run (a lost one, say) as a new run on the coordinator.
+#   sim/c2-retry RUN_ID
+set -euo pipefail
+. "$(dirname "$0")/config"
+c2_login
+c2_cli retry "${1:?usage: sim/c2-retry RUN_ID}"

@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# C2 on VMs: one Fabro server that runs no workers, and worker agents on
+# other machines that share nothing with it but the network.
+#   fsim-origin   the "GitHub" (from sim/up), also serving the Fabro binary
+#   fsim-coord    the Fabro server, FABRO_WORKER_RUNTIME=pull: the only
+#                 machine with the server's storage and secrets
+#   fsim-aN       worker agents: `fabro worker-agent`, their own Fabro home
+#                 and their own clone of the repo
+# Runs target the folder /home/sim/factory, which is a separate clone on
+# each machine (Fabro's Git target needs GitHub).
+#
+#   sim/c2-up [AGENTS]     default 3
+# Uses the fork's binary: C2_FABRO_BIN, default ../fabro/target/debug/fabro.
+set -euo pipefail
+. "$(dirname "$0")/config"
+n=${1:-3}
+bin=$C2_FABRO_BIN
+[[ -x $bin ]] || die "No Fabro binary at $bin: build the fork (see README) or set C2_FABRO_BIN."
+LEASE_TTL=${LEASE_TTL:-15}
+COORD=$PREFIX-coord
+PORT=32377
+[[ -f "$KEY" ]] || ssh-keygen -q -t ed25519 -N '' -C fabro-sim -f "$KEY"
+
+strip -o "$STATE/fabro-c2" "$bin"
+FABRO_BIN=$STATE/fabro-c2 "$SIM_DIR/up" 0   # pool, origin serving this binary, seed
+origin_ip=$(vm_ip "$ORIGIN_VM")
+hex() { od -An -tx1 -N32 /dev/urandom | tr -d ' \n'; }
+[[ -f $STATE/c2-dev-token ]] || echo "fabro_dev_$(hex)" > "$STATE/c2-dev-token"
+token=$(cat "$STATE/c2-dev-token")
+
+common_runcmd() {
+    cat <<EOF
+  - curl -fsS -o /usr/local/bin/fabro http://$origin_ip:8080/fabro
+  - chmod 0755 /usr/local/bin/fabro
+  - sudo -u sim git clone -q git://$origin_ip/factory.git /home/sim/factory
+EOF
+}
+
+# --- coordinator -------------------------------------------------------------
+if ! virsh dominfo "$COORD" >/dev/null 2>&1; then
+    ud=$STATE/$COORD.user-data
+    cat > "$ud" <<EOF
+#cloud-config
+hostname: $COORD
+$(user_block)
+packages: [git, curl]
+write_files:
+  - path: /home/sim/.fabro/runtime.env
+    permissions: '0600'
+    content: |
+      SESSION_SECRET=$(hex)
+      FABRO_DEV_TOKEN=$token
+      FABRO_WORKER_RUNTIME=pull
+      FABRO_WORKER_LEASE_TTL_SECS=$LEASE_TTL
+      FABRO_NO_UPGRADE_CHECK=1
+  - path: /home/sim/.fabro/settings.toml
+    content: |
+      _version = 1
+
+      [cli.target]
+      type = "http"
+      url = "http://127.0.0.1:$PORT"
+
+      [server.auth]
+      methods = ["dev-token"]
+
+      [environments.local]
+      provider = "local"
+  - path: /etc/systemd/system/fabro-server.service
+    content: |
+      [Unit]
+      Description=Fabro server (pull workers)
+      After=network-online.target
+      [Service]
+      User=sim
+      Environment=FABRO_HOME=/home/sim/.fabro
+      EnvironmentFile=/home/sim/.fabro/runtime.env
+      ExecStart=/usr/local/bin/fabro server start --foreground --bind 0.0.0.0:$PORT --storage-dir /home/sim/.fabro/storage --config /home/sim/.fabro/settings.toml --max-concurrent-runs 20
+      Restart=always
+      RestartSec=3
+      [Install]
+      WantedBy=multi-user.target
+runcmd:
+  # write_files ran before the user existed: give sim its home back first.
+  - chown -R sim:sim /home/sim
+$(common_runcmd)
+  - systemctl daemon-reload
+  - systemctl enable --now fabro-server
+EOF
+    echo "Creating $COORD..."
+    make_vm "$COORD" 1536 2 "$ud"
+fi
+wait_ip "$COORD" >/dev/null
+wait_ssh "$COORD"
+echo "$COORD: $(wait_cloud_init "$COORD" | tail -1)"
+coord_ip=$(vm_ip "$COORD")
+on "$COORD" "for i in \$(seq 60); do curl -fs http://127.0.0.1:$PORT/health >/dev/null && break; sleep 1; done
+             FABRO_NO_UPGRADE_CHECK=1 fabro auth login --server http://127.0.0.1:$PORT --dev-token $token"
+
+# The Docker environment GitHub-target runs use (sim/c2-gh-submit).
+curl -fsS -o /dev/null -X POST -H "Authorization: Bearer $token" \
+    -H 'Content-Type: application/json' "http://$coord_ip:$PORT/api/v1/environments" \
+    -d '{"id":"docker-scm","provider":"docker","cwd":null,
+         "image":{"docker":"buildpack-deps:trixie-scm","dockerfile":null},
+         "resources":{"cpu":null,"memory":null,"disk":null},
+         "network":{"mode":"allow_all","allow":[]},
+         "lifecycle":{"preserve":false,"stop_on_terminal":true,"auto_stop":null},
+         "labels":{},"env":{}}' || echo "(environment docker-scm: exists or could not be created)"
+
+# --- agents ------------------------------------------------------------------
+new=()
+for i in $(seq "$n"); do
+    vm=$PREFIX-a$i
+    virsh dominfo "$vm" >/dev/null 2>&1 && continue
+    ud=$STATE/$vm.user-data
+    cat > "$ud" <<EOF
+#cloud-config
+hostname: $vm
+$(user_block)
+packages: [git, curl, docker.io]
+write_files:
+  - path: /etc/systemd/system/fabro-agent.service
+    content: |
+      [Unit]
+      Description=Fabro worker agent
+      After=network-online.target
+      [Service]
+      User=sim
+      Environment=FABRO_NO_UPGRADE_CHECK=1
+      ExecStart=/usr/local/bin/fabro worker-agent --server http://$coord_ip:$PORT --name $vm --dir /home/sim/agents/$vm
+      Restart=always
+      RestartSec=3
+      [Install]
+      WantedBy=multi-user.target
+runcmd:
+$(common_runcmd)
+  # Git targets run in Docker: a cloning provider (see sim/c2-gh-submit).
+  - usermod -aG docker sim
+  - docker pull -q buildpack-deps:trixie-scm
+  - sudo -u sim env FABRO_NO_UPGRADE_CHECK=1 fabro auth login --server http://$coord_ip:$PORT --dev-token $token
+  - systemctl daemon-reload
+  - systemctl enable --now fabro-agent
+EOF
+    echo "Creating $vm..."
+    make_vm "$vm" 1536 1 "$ud"
+    new+=("$vm")
+done
+for vm in "${new[@]}"; do
+    wait_ip "$vm" >/dev/null
+    wait_ssh "$vm"
+    echo "$vm: $(wait_cloud_init "$vm" | tail -1), agent $(on "$vm" 'systemctl is-active fabro-agent')"
+done
+echo
+echo "Server http://$coord_ip:$PORT (pull, lease TTL ${LEASE_TTL}s) on $COORD"
+echo "Agents: $(virsh list --name | grep -E "^$PREFIX-a[0-9]+$" | sort -V | paste -sd' ')"
+echo "Next: sim/c2-submit, then sim/c2-status."

@@ -1,0 +1,15 @@
+# Shared settings for the C2 (pull worker) test, sourced by the c2/ scripts.
+C2_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO_DIR=$(dirname "$C2_DIR")
+STATE=$C2_DIR/.state
+FABRO_SRC=${FABRO_SRC:-$(cd "$REPO_DIR/.." && pwd)/fabro}
+F=${C2_FABRO_BIN:-$FABRO_SRC/target/debug/fabro}
+PORT=${C2_PORT:-32377}
+URL=http://127.0.0.1:$PORT
+LEASE_TTL=${LEASE_TTL:-10}
+export FABRO_NO_UPGRADE_CHECK=1
+
+die() { echo "$*" >&2; exit 1; }
+# Run the CLI as the operator (the server's own home holds its login).
+op() { FABRO_HOME=$STATE/server/home "$F" "$@" --server "$URL"; }
+agent_pids() { pgrep -f -- "worker-agent --server $URL" || true; }

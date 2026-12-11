@@ -1,0 +1,5 @@
+[workflow]
+graph = "workflow.fabro"
+
+# One run per task: the server's queue hands each run to exactly one worker,
+# so this workflow takes no claim. The goal names the task file.

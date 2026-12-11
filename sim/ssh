@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# SSH to a simulation VM as sim, e.g. sim/ssh fsim-b1, or sim/ssh fsim-b1 fabro ps
+set -euo pipefail
+. "$(dirname "$0")/config"
+vm=${1:?usage: sim/ssh VM [COMMAND...]}; shift
+exec ssh -t "${SSH_OPTS[@]}" "sim@$(vm_ip "$vm")" "$@"

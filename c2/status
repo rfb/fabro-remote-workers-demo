@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Runs as the server sees them, and results as origin sees them.
+set -euo pipefail
+. "$(dirname "$0")/env"
+echo "== runs (server)"
+op ps -a 2>&1 | head -30
+echo
+echo "== results (origin)"
+g() { git -C "$STATE/origin.git" "$@"; }
+done=0 dups=0
+for t in $(ls "$STATE/checkout/tasks" | sed -n 's/\.md$//p'); do
+    builds=$(g for-each-ref --format=x "refs/heads/log/task-$t/" | wc -l)
+    (( builds > 1 )) && dups=$((dups + builds - 1))
+    if g rev-parse -q --verify "results/task-$t" >/dev/null; then
+        done=$((done + 1))
+        printf '  %s  %s\n' "$t" "$(g log -1 --format=%s "results/task-$t")"
+    else
+        printf '  %s  -\n' "$t"
+    fi
+done
+echo "Done $done; duplicate builds: $dups"
+echo
+echo "== agents"
+for d in "$STATE"/agents/*/; do
+    a=$(basename "$d")
+    pid=$(cat "$d/agent.pid" 2>/dev/null || true)
+    state=stopped
+    [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null && state="running (pid $pid)"
+    [[ -n $pid ]] && grep -q "^State:.*T" "/proc/$pid/status" 2>/dev/null && state="frozen (pid $pid)"
+    printf '  %-4s %-22s %s\n' "$a" "$state" "$(tail -1 "$d/agent.log" 2>/dev/null | cut -c1-90)"
+done
